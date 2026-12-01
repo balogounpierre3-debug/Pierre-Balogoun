@@ -1,0 +1,747 @@
+<?php
+/* ============================================================
+   messages.php — CÔTÉ CLIENT  (à placer à la racine du site)
+   - Discussion avec le prestataire
+   - Boutons Valider / Rejeter (reservation.statut_demande)
+   - Paiement définitif FedaPay (UNIQUEMENT le client) -> table paiements
+   ============================================================ */
+session_start();
+
+ini_set('display_errors', 0);
+ini_set('log_errors', 1);
+ini_set('error_log', __DIR__ . '/messages_error.log');
+
+require_once __DIR__ . '/include/connect.php';
+$inscrit = $inscrit ?? $bdd ?? null;
+if (!($inscrit instanceof PDO)) die('Connexion base de données introuvable.');
+
+/* ---------- Config FedaPay (à remplacer par vos clés) ---------- */
+if (!defined('FEDAPAY_ENV'))        define('FEDAPAY_ENV', 'sandbox');            // 'sandbox' ou 'live'
+if (!defined('FEDAPAY_PUBLIC_KEY')) define('FEDAPAY_PUBLIC_KEY', 'pk_sandbox_XXXXXXXXXXXXXXXX');
+if (!defined('FEDAPAY_SECRET_KEY')) define('FEDAPAY_SECRET_KEY', 'sk_sandbox_XXXXXXXXXXXXXXXX');
+$FEDAPAY_API = FEDAPAY_ENV === 'live' ? 'https://api.fedapay.com/v1' : 'https://sandbox-api.fedapay.com/v1';
+
+/* ---------- Client connecté ---------- */
+if (empty($_SESSION['user_client'])) { header('Location: login.php'); exit; }
+$currentUserId = (int)$_SESSION['user_client'];
+
+/* ---------- Auto-détection des colonnes ---------- */
+function tableColumns(PDO $pdo, string $table): array {
+    $stmt = $pdo->prepare("SELECT COLUMN_NAME FROM INFORMATION_SCHEMA.COLUMNS
+                           WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = ?");
+    $stmt->execute([$table]);
+    return array_column($stmt->fetchAll(), 'COLUMN_NAME');
+}
+$convCols = tableColumns($inscrit, 'conversations');
+$msgCols  = tableColumns($inscrit, 'messages');
+if (!$convCols) die("La table 'conversations' n'existe pas.");
+if (!$msgCols)  die("La table 'messages' n'existe pas.");
+
+$CLIENT_COL = null;
+foreach (['utilisateurs_id','client_id','utilisateur_id','user_id','client','utilisateur'] as $c) {
+    if (in_array($c, $convCols, true)) { $CLIENT_COL = $c; break; }
+}
+if (!$CLIENT_COL) die("Colonne 'client' introuvable.");
+$PRO_COL = null;
+foreach (['prestataire_id','provider_id','prestataire'] as $c) {
+    if (in_array($c, $convCols, true)) { $PRO_COL = $c; break; }
+}
+if (!$PRO_COL) die("Colonne 'prestataire' introuvable.");
+$AUTHOR_COL = null;
+foreach (['utilisateurs_id','expediteur_id','auteur_id','sender_id','user_id','utilisateur_id','prestataire_id'] as $c) {
+    if (in_array($c, $msgCols, true)) { $AUTHOR_COL = $c; break; }
+}
+if (!$AUTHOR_COL) die("Colonne 'auteur' introuvable.");
+$LU_COL = in_array('lu', $msgCols, true) ? 'lu' : null;
+
+/* ---------- Helpers ---------- */
+function postMessage(PDO $pdo, string $authorCol, int $convId, int $proId, int $authorId, string $text): void {
+    $pdo->prepare("INSERT INTO messages (conversation_id, prestataire_id, $authorCol, contenu) VALUES (?,?,?,?)")
+        ->execute([$convId, $proId, $authorId, $text]);
+    $pdo->prepare("UPDATE conversations SET updated_at = NOW() WHERE id = ?")->execute([$convId]);
+}
+
+/** Conversation + réservation, uniquement si elle appartient à CE client. */
+function loadConv(PDO $pdo, string $clientCol, string $proCol, int $convId, int $clientId): ?array {
+    $s = $pdo->prepare("
+        SELECT c.id AS conv_id, c.$clientCol AS client_id, c.$proCol AS pro_id, c.reservation_id,
+               r.statut, r.statut_demande, r.paye, r.prix_base, r.telephone
+        FROM conversations c
+        LEFT JOIN reservation r ON r.id = c.reservation_id
+        WHERE c.id = ? AND c.$clientCol = ? LIMIT 1");
+    $s->execute([$convId, $clientId]);
+    return $s->fetch() ?: null;
+}
+function stateFromRow(array $row): array {
+    return [
+        'has'            => !empty($row['reservation_id']),
+        'reservation_id' => (int)($row['reservation_id'] ?? 0),
+        'statut'         => (string)($row['statut'] ?? ''),
+        'statut_demande' => (string)($row['statut_demande'] ?? 'en_attente'),
+        'paye'           => (int)($row['paye'] ?? 0),
+        'montant'        => (float)($row['prix_base'] ?? 0),
+    ];
+}
+function fedapayGetTransaction(string $api, string $secret, $txId): ?array {
+    $ch = curl_init($api . '/transactions/' . rawurlencode((string)$txId));
+    curl_setopt_array($ch, [
+        CURLOPT_RETURNTRANSFER => true,
+        CURLOPT_TIMEOUT        => 20,
+        CURLOPT_HTTPHEADER     => ['Authorization: Bearer ' . $secret, 'Accept: application/json'],
+    ]);
+    $out  = curl_exec($ch);
+    $code = curl_getinfo($ch, CURLINFO_HTTP_CODE);
+    curl_close($ch);
+    if ($out === false || $code < 200 || $code >= 300) return null;
+    $json = json_decode($out, true);
+    if (!is_array($json)) return null;
+    return $json['v1/transaction'] ?? $json['transaction'] ?? $json;
+}
+
+/* ---------- ?reservation=<id> : ouvrir / créer la conversation ---------- */
+if (!empty($_GET['reservation']) && empty($_GET['conv'])) {
+    $rid = (int)$_GET['reservation'];
+    $st = $inscrit->prepare('SELECT * FROM reservation WHERE id = ? LIMIT 1');
+    $st->execute([$rid]);
+    $resa = $st->fetch();
+
+    if ($resa && in_array($resa['statut'], ['confirmee', 'en_cours', 'terminee'], true)) {
+        $stE = $inscrit->prepare('SELECT id, prenom, nom, email FROM utilisateurs WHERE id = ? LIMIT 1');
+        $stE->execute([$currentUserId]);
+        $client = $stE->fetch();
+        if ($client && strcasecmp($client['email'] ?? '', (string)($resa['email'] ?? '')) === 0) {
+            $stConv = $inscrit->prepare('SELECT id FROM conversations WHERE reservation_id = ? LIMIT 1');
+            $stConv->execute([$rid]);
+            $convId = (int)$stConv->fetchColumn();
+            if (!$convId) {
+                $sujet = trim(($resa['type_evenement'] ?? 'Réservation') . ' — ' . $client['prenom'] . ' ' . $client['nom']);
+                $inscrit->prepare("INSERT INTO conversations (reservation_id, $CLIENT_COL, $PRO_COL, sujet) VALUES (?,?,?,?)")
+                        ->execute([$rid, $currentUserId, (int)$resa['prestataire_id'], $sujet]);
+                $convId = (int)$inscrit->lastInsertId();
+            }
+            while (ob_get_level()) { ob_end_clean(); }
+            header('Location: messages.php?conv=' . $convId); exit;
+        }
+    }
+    while (ob_get_level()) { ob_end_clean(); }
+    header('Location: messages.php'); exit;
+}
+
+/* ---------- Liste des conversations du client ---------- */
+$nonLusSql = $LU_COL
+    ? "AND m.$LU_COL = 0 AND m.$AUTHOR_COL <> :uid_lu"
+    : "AND m.$AUTHOR_COL <> :uid_lu";
+$sql = "
+    SELECT c.id, c.sujet, c.reservation_id, c.updated_at, c.$PRO_COL AS pro_id,
+           u.prenom, u.nom,
+           (SELECT contenu FROM messages m WHERE m.conversation_id = c.id ORDER BY m.created_at DESC LIMIT 1) AS last_msg,
+           (SELECT created_at FROM messages m WHERE m.conversation_id = c.id ORDER BY m.created_at DESC LIMIT 1) AS last_at,
+           (SELECT COUNT(*) FROM messages m WHERE m.conversation_id = c.id $nonLusSql) AS non_lus
+    FROM conversations c
+    LEFT JOIN utilisateurs u ON u.id = c.$PRO_COL
+    WHERE c.$CLIENT_COL = :uid_cli
+    ORDER BY c.updated_at DESC";
+$stmt = $inscrit->prepare($sql);
+$stmt->execute(['uid_lu' => $currentUserId, 'uid_cli' => $currentUserId]);
+$rows = $stmt->fetchAll();
+
+function getProInfo(PDO $pdo, int $proId): array {
+    static $cache = [];
+    if (isset($cache[$proId])) return $cache[$proId];
+    try {
+        $s = $pdo->prepare('SELECT nom_public, localisation FROM prestataire WHERE id = ? LIMIT 1');
+        $s->execute([$proId]);
+        $pro = $s->fetch() ?: [];
+        $s2 = $pdo->prepare('SELECT nom FROM categorie WHERE prestataire_id = ? ORDER BY id LIMIT 1');
+        $s2->execute([$proId]);
+        return $cache[$proId] = [
+            'nom'   => $pro['nom_public'] ?? 'Prestataire',
+            'ville' => $pro['localisation'] ?? '',
+            'cat'   => $s2->fetchColumn() ?: 'Prestataire',
+        ];
+    } catch (Throwable $e) {
+        return $cache[$proId] = ['nom' => 'Prestataire', 'ville' => '', 'cat' => 'Prestataire'];
+    }
+}
+
+$conversations = [];
+foreach ($rows as $r) {
+    $p = getProInfo($inscrit, (int)$r['pro_id']);
+    $name = $p['nom'] ?: trim(($r['prenom'] ?? '') . ' ' . ($r['nom'] ?? ''));
+    $conversations[] = [
+        'id'       => (int)$r['id'],
+        'name'     => $name ?: 'Prestataire',
+        'role'     => $p['cat'] . ($p['ville'] ? ' · ' . $p['ville'] : ''),
+        'avatar'   => mb_strtoupper(mb_substr($name ?: '?', 0, 1)),
+        'last_msg' => $r['last_msg'] ?: '',
+        'last_at'  => $r['last_at'] ?: '',
+        'non_lus'  => (int)$r['non_lus'],
+    ];
+}
+
+/* ---------- Infos du client (pré-remplissage FedaPay) ---------- */
+$sp = $inscrit->prepare('SELECT email, prenom, nom FROM utilisateurs WHERE id = ? LIMIT 1');
+$sp->execute([$currentUserId]);
+$payer = $sp->fetch() ?: ['email' => '', 'prenom' => '', 'nom' => ''];
+
+/* ---------- AJAX ---------- */
+if ($_SERVER['REQUEST_METHOD'] === 'POST' && isset($_POST['action'])) {
+    header('Content-Type: application/json; charset=utf-8');
+    try {
+        $action = $_POST['action'];
+        $convId = (int)($_POST['conversation_id'] ?? 0);
+
+        if ($action === 'send') {
+            $text = trim($_POST['contenu'] ?? '');
+            if (!$convId || $text === '') throw new Exception('Message vide');
+            $conv = loadConv($inscrit, $CLIENT_COL, $PRO_COL, $convId, $currentUserId);
+            if (!$conv) throw new Exception('Conversation introuvable ou accès refusé');
+            postMessage($inscrit, $AUTHOR_COL, $convId, (int)$conv['pro_id'], $currentUserId, $text);
+            echo json_encode(['success' => true]);
+        }
+        elseif ($action === 'fetch') {
+            $conv = loadConv($inscrit, $CLIENT_COL, $PRO_COL, $convId, $currentUserId);
+            if (!$conv) throw new Exception('Conversation introuvable ou accès refusé');
+            $stmt = $inscrit->prepare("
+                SELECT m.id, m.$AUTHOR_COL AS author_id, m.contenu, m.created_at
+                FROM messages m WHERE m.conversation_id = ? ORDER BY m.created_at ASC");
+            $stmt->execute([$convId]);
+            $msgs = $stmt->fetchAll();
+            if ($LU_COL) {
+                $inscrit->prepare("UPDATE messages SET $LU_COL = 1 WHERE conversation_id = ? AND $AUTHOR_COL <> ?")
+                        ->execute([$convId, $currentUserId]);
+            }
+            echo json_encode(['success' => true, 'messages' => $msgs, 'state' => stateFromRow($conv)]);
+        }
+        elseif ($action === 'decision') {
+            $decision = (string)($_POST['decision'] ?? '');
+            if (!in_array($decision, ['acceptee', 'refusee'], true)) throw new Exception('Décision invalide');
+            $conv = loadConv($inscrit, $CLIENT_COL, $PRO_COL, $convId, $currentUserId);
+            if (!$conv || !$conv['reservation_id']) throw new Exception('Conversation introuvable ou accès refusé');
+            if ((int)$conv['paye'] === 1) throw new Exception('Le paiement a déjà été effectué.');
+            if ($conv['statut'] !== 'confirmee') throw new Exception("Cette réservation n'est plus modifiable.");
+
+            if ($conv['statut_demande'] !== $decision) {
+                $inscrit->prepare('UPDATE reservation SET statut_demande = ? WHERE id = ?')
+                        ->execute([$decision, (int)$conv['reservation_id']]);
+                $txt = $decision === 'acceptee'
+                    ? "✅ Le client a validé la demande. Il peut maintenant procéder au paiement."
+                    : "❌ Le client a rejeté la demande.";
+                postMessage($inscrit, $AUTHOR_COL, $convId, (int)$conv['pro_id'], $currentUserId, $txt);
+            }
+            $conv = loadConv($inscrit, $CLIENT_COL, $PRO_COL, $convId, $currentUserId);
+            echo json_encode(['success' => true, 'state' => stateFromRow($conv)]);
+        }
+        elseif ($action === 'pay_verify') {
+            $txId = trim((string)($_POST['transaction_id'] ?? ''));
+            if (!$convId || $txId === '') throw new Exception('Données de paiement manquantes');
+
+            $conv = loadConv($inscrit, $CLIENT_COL, $PRO_COL, $convId, $currentUserId);
+            if (!$conv || !$conv['reservation_id']) throw new Exception('Conversation introuvable ou accès refusé');
+            if ((int)$conv['paye'] === 1) throw new Exception('Déjà payé.');
+            if ($conv['statut_demande'] !== 'acceptee') throw new Exception("La demande n'a pas été validée.");
+
+            $dup = $inscrit->prepare('SELECT id FROM paiements WHERE txid = ? LIMIT 1');
+            $dup->execute([$txId]);
+            if ($dup->fetch()) throw new Exception('Transaction déjà enregistrée.');
+
+            $tx = fedapayGetTransaction($FEDAPAY_API, FEDAPAY_SECRET_KEY, $txId);
+            if (!$tx) throw new Exception('Impossible de vérifier la transaction FedaPay.');
+            if (($tx['status'] ?? '') !== 'approved') throw new Exception('Paiement non approuvé (' . ($tx['status'] ?? 'inconnu') . ').');
+
+            $attendu = (int)round((float)$conv['prix_base']);
+            if ((int)round((float)($tx['amount'] ?? 0)) !== $attendu) throw new Exception('Montant incohérent.');
+
+            $methode = (string)($tx['mode'] ?? 'fedapay');
+            $rid     = (int)$conv['reservation_id'];
+
+            $inscrit->beginTransaction();
+            try {
+                $inscrit->prepare("INSERT INTO paiements
+                        (reservation_id, conversation_id, client_id, prestataire_id, montant, methode, telephone, txid, statut, created_at)
+                        VALUES (?,?,?,?,?,?,?,?,?,NOW())")
+                    ->execute([$rid, $convId, $currentUserId, (int)$conv['pro_id'], $attendu,
+                               $methode, (string)($conv['telephone'] ?? ''), $txId, 'approved']);
+                $inscrit->prepare("UPDATE reservation SET paye = 1, paye_le = NOW(), fedapay_txid = ?, statut = 'en_cours' WHERE id = ?")
+                        ->execute([$txId, $rid]);
+                postMessage($inscrit, $AUTHOR_COL, $convId, (int)$conv['pro_id'], $currentUserId,
+                    "💳 Paiement de " . number_format($attendu, 0, ',', ' ') . " FCFA effectué avec succès. La réservation est maintenant en cours.");
+                $inscrit->commit();
+            } catch (Throwable $e) { $inscrit->rollBack(); throw $e; }
+
+            $conv = loadConv($inscrit, $CLIENT_COL, $PRO_COL, $convId, $currentUserId);
+            echo json_encode(['success' => true, 'state' => stateFromRow($conv)]);
+        }
+        else throw new Exception('Action inconnue');
+    } catch (Exception $e) {
+        error_log('[messages client] ' . $e->getMessage());
+        echo json_encode(['success' => false, 'error' => $e->getMessage()]);
+    } catch (Throwable $e) {
+        error_log('[messages client FATAL] ' . $e->getMessage() . ' line ' . $e->getLine());
+        echo json_encode(['success' => false, 'error' => 'Erreur serveur']);
+    }
+    exit;
+}
+
+$totalNonLus = array_sum(array_column($conversations, 'non_lus'));
+$totalConvs  = count($conversations);
+$activeConv  = isset($_GET['conv']) ? (int)$_GET['conv'] : ($conversations[0]['id'] ?? 0);
+
+require __DIR__ . '/header.php';
+?>
+
+<style>
+  .msg-wrapper *, .msg-wrapper *::before, .msg-wrapper *::after { box-sizing: border-box; }
+  .msg-wrapper {
+    --gold: #C9A227; --gold-dark: #A8873A; --gold-deep: #8A6F26; --gold-light: #E8D48B; --champagne: #F5EDD8;
+    --dark: #2A1B3D; --dark-2: #3E2A5A; --gray: #6B7280; --light: #FBF8F1; --border: #E8E1D0;
+    --shadow-lg: 0 16px 40px rgba(42,27,61,0.12); --gold-shadow: 0 6px 20px rgba(201,162,39,0.35);
+    font-family: 'Segoe UI', system-ui, -apple-system, sans-serif; color: var(--dark); line-height: 1.6;
+  }
+  .msg-wrapper a { color: inherit; text-decoration: none; }
+  .msg-wrapper .container { max-width: 1180px; margin: 0 auto; padding: 0 24px; }
+  @keyframes gradientShift { 0%{background-position:0% 50%;} 50%{background-position:100% 50%;} 100%{background-position:0% 50%;} }
+  @keyframes msgIn { from { opacity: 0; transform: translateY(12px); } to { opacity: 1; transform: translateY(0); } }
+
+  .msg-wrapper .msg-hero { position: relative; padding: 40px 0 36px;
+    background: linear-gradient(135deg, rgba(42,27,61,0.92), rgba(42,27,61,0.62) 45%, rgba(201,162,39,0.5)),
+      url('https://images.unsplash.com/photo-1519671482749-fd09be7ccebf?auto=format&fit=crop&w=1600&q=80') center/cover no-repeat;
+    color: #fff; overflow: hidden; margin-bottom: 24px; }
+  .msg-wrapper .msg-hero::after { content:""; position:absolute; left:0; right:0; bottom:0; height:4px;
+    background: linear-gradient(90deg, var(--gold), var(--gold-light), var(--gold)); background-size: 200% 100%; animation: gradientShift 5s ease infinite; }
+  .msg-wrapper .msg-hero-inner { display: flex; align-items: center; justify-content: space-between; gap: 24px; flex-wrap: wrap; position: relative; z-index: 2; }
+  .msg-wrapper .msg-hero h1 { font-size: clamp(1.4rem, 2.8vw, 1.9rem); font-weight: 800; margin-bottom: 4px; }
+  .msg-wrapper .msg-hero h1 em { font-style: normal; color: var(--gold-light); }
+  .msg-wrapper .msg-hero p { opacity: 0.95; font-size: 0.95rem; max-width: 520px; }
+  .msg-wrapper .msg-hero-stats { display: flex; gap: 22px; }
+  .msg-wrapper .msg-hero-stats div { display: flex; flex-direction: column; }
+  .msg-wrapper .msg-hero-stats strong { font-size: 1.25rem; font-weight: 800; color: var(--gold-light); }
+  .msg-wrapper .msg-hero-stats span { font-size: 0.72rem; opacity: 0.85; text-transform: uppercase; letter-spacing: 0.6px; }
+
+  .msg-wrapper .messaging { display: grid; grid-template-columns: 340px minmax(0, 1fr); height: calc(100vh - 260px); min-height: 520px;
+    background: #fff; border: 1px solid var(--border); border-radius: 22px; overflow: hidden; box-shadow: var(--shadow-lg); margin-bottom: 40px; }
+
+  .msg-wrapper .conv-sidebar { background: var(--light); border-right: 1px solid var(--border); display: flex; flex-direction: column; min-width: 0; min-height: 0; height: 100%; }
+  .msg-wrapper .conv-head { padding: 18px 18px 12px; border-bottom: 1px solid var(--border); background: #fff; flex-shrink: 0; }
+  .msg-wrapper .conv-head h2 { font-size: 1rem; font-weight: 800; margin-bottom: 10px; display: flex; align-items: center; justify-content: space-between; }
+  .msg-wrapper .conv-head h2 span { font-size: 0.7rem; font-weight: 800; background: var(--gold); color: var(--dark); padding: 3px 10px; border-radius: 999px; }
+  .msg-wrapper .conv-search { position: relative; }
+  .msg-wrapper .conv-search input { width: 100%; padding: 9px 12px 9px 36px; border-radius: 10px; border: 1px solid var(--border); background: var(--light);
+    font-family: inherit; font-size: 0.86rem; outline: none; transition: all .25s ease; }
+  .msg-wrapper .conv-search input:focus { border-color: var(--gold); background: #fff; box-shadow: 0 0 0 3px rgba(201,162,39,0.15); }
+  .msg-wrapper .conv-search .ico { position: absolute; left: 12px; top: 50%; transform: translateY(-50%); font-size: 0.9rem; pointer-events: none; }
+  .msg-wrapper .conv-filters { display: flex; gap: 6px; padding: 10px 14px; border-bottom: 1px solid var(--border); background: #fff; flex-shrink: 0; overflow-x: auto; scrollbar-width: none; }
+  .msg-wrapper .conv-filter { padding: 5px 11px; border-radius: 999px; font-size: 0.76rem; font-weight: 700; border: 1px solid var(--border); background: #fff;
+    color: var(--gray); cursor: pointer; white-space: nowrap; font-family: inherit; transition: all .25s ease; }
+  .msg-wrapper .conv-filter.is-current { background: var(--gold); border-color: var(--gold); color: var(--dark); box-shadow: var(--gold-shadow); }
+  .msg-wrapper .conv-list { flex: 1 1 auto; min-height: 0; overflow-y: auto; padding: 8px; }
+  .msg-wrapper .conv-item { display: flex; gap: 12px; padding: 11px; border-radius: 12px; cursor: pointer; transition: all .25s ease; position: relative; border: 1px solid transparent; }
+  .msg-wrapper .conv-item:hover { background: #fff; border-color: var(--border); }
+  .msg-wrapper .conv-item.is-active { background: #fff; border-color: var(--gold); box-shadow: 0 6px 16px rgba(201,162,39,0.15); }
+  .msg-wrapper .conv-avatar, .msg-wrapper .chat-avatar { width: 42px; height: 42px; border-radius: 50%; flex-shrink: 0;
+    background: linear-gradient(135deg, var(--gold), var(--gold-deep)); color: var(--dark); display: grid; place-items: center; font-weight: 800; font-size: 0.95rem; }
+  .msg-wrapper .conv-body { flex: 1; min-width: 0; }
+  .msg-wrapper .conv-top { display: flex; justify-content: space-between; align-items: baseline; gap: 8px; }
+  .msg-wrapper .conv-name { font-size: 0.9rem; font-weight: 800; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .msg-wrapper .conv-time { font-size: 0.7rem; color: var(--gray); flex-shrink: 0; }
+  .msg-wrapper .conv-role { font-size: 0.72rem; color: var(--gold-deep); font-weight: 600; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .msg-wrapper .conv-preview { font-size: 0.8rem; color: var(--gray); margin-top: 3px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .msg-wrapper .conv-item.unread .conv-preview { color: var(--dark); font-weight: 600; }
+  .msg-wrapper .conv-badge { position: absolute; right: 10px; bottom: 10px; background: var(--gold); color: var(--dark); font-size: 0.68rem; font-weight: 800;
+    min-width: 18px; height: 18px; padding: 0 5px; border-radius: 999px; display: grid; place-items: center; }
+  .msg-wrapper .empty-conv { padding: 40px 16px; text-align: center; color: var(--gray); font-size: 0.88rem; }
+
+  .msg-wrapper .chat-panel { display: flex; flex-direction: column; min-width: 0; min-height: 0; height: 100%; background: linear-gradient(180deg, #fff 0%, #FFFDF7 100%); }
+  .msg-wrapper .chat-head { flex-shrink: 0; padding: 14px 20px; border-bottom: 1px solid var(--border); display: flex; align-items: center; gap: 12px; background: #fff; flex-wrap: wrap; }
+  .msg-wrapper .chat-ident { flex: 1; min-width: 140px; }
+  .msg-wrapper .chat-ident h3 { font-size: 0.98rem; font-weight: 800; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .msg-wrapper .chat-ident p { font-size: 0.76rem; color: var(--gray); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .msg-wrapper .chat-actions { display: flex; gap: 6px; flex-shrink: 0; align-items: center; }
+  .msg-wrapper .icon-btn { width: 36px; height: 36px; border-radius: 10px; border: 1px solid var(--border); background: #fff; color: var(--gray);
+    cursor: pointer; display: grid; place-items: center; font-size: 0.95rem; transition: all .25s ease; }
+  .msg-wrapper .icon-btn:hover { border-color: var(--gold); background: var(--champagne); }
+
+  .msg-wrapper .dec-btn { height: 36px; padding: 0 14px; border-radius: 10px; border: 1px solid var(--border); font-family: inherit; font-size: .8rem; font-weight: 800; cursor: pointer; transition: all .25s ease; white-space: nowrap; }
+  .msg-wrapper .dec-ok { background: var(--gold); border-color: var(--gold); color: var(--dark); box-shadow: var(--gold-shadow); }
+  .msg-wrapper .dec-ok:hover:not(:disabled) { background: var(--dark); color: var(--gold-light); border-color: var(--dark); }
+  .msg-wrapper .dec-ko { background: #fff; color: #B91C1C; }
+  .msg-wrapper .dec-ko:hover:not(:disabled) { background: #FEF2F2; border-color: #DC2626; }
+  .msg-wrapper .dec-btn:disabled { opacity: .45; cursor: not-allowed; box-shadow: none; }
+  .msg-wrapper .dec-btn[hidden] { display: none; }
+
+  .msg-wrapper .chat-state { flex-shrink: 0; display: none; align-items: center; justify-content: space-between; gap: 12px; flex-wrap: wrap; padding: 10px 20px; font-size: .84rem; font-weight: 700; border-bottom: 1px solid var(--border); }
+  .msg-wrapper .chat-state.show { display: flex; }
+  .msg-wrapper .chat-state.st-wait { background: var(--champagne); color: var(--gold-deep); }
+  .msg-wrapper .chat-state.st-pay  { background: rgba(201,162,39,.18); color: var(--gold-deep); }
+  .msg-wrapper .chat-state.st-ok   { background: rgba(16,185,129,.12); color: #047857; }
+  .msg-wrapper .chat-state.st-ko   { background: rgba(220,38,38,.08); color: #B91C1C; }
+  .msg-wrapper .pay-btn { height: 36px; padding: 0 16px; border-radius: 10px; border: none; cursor: pointer; background: var(--dark); color: var(--gold-light); font-family: inherit; font-weight: 800; font-size: .82rem; transition: all .25s ease; }
+  .msg-wrapper .pay-btn:hover { background: var(--gold); color: var(--dark); }
+
+  .msg-wrapper .chat-messages { flex: 1 1 auto; min-height: 0; overflow-y: auto; padding: 20px 22px; display: flex; flex-direction: column; gap: 12px; scroll-behavior: smooth; }
+  .msg-wrapper .day-separator { align-self: center; font-size: 0.7rem; font-weight: 700; color: var(--gray); background: var(--light); padding: 4px 12px; border-radius: 999px; text-transform: uppercase; }
+  .msg-wrapper .msg-row { display: flex; gap: 8px; max-width: 78%; animation: msgIn .3s ease both; }
+  .msg-wrapper .msg-row.incoming { align-self: flex-start; }
+  .msg-wrapper .msg-row.outgoing { align-self: flex-end; flex-direction: row-reverse; }
+  .msg-wrapper .msg-bubble { padding: 10px 14px; border-radius: 14px; font-size: 0.9rem; line-height: 1.45; word-wrap: break-word; box-shadow: 0 2px 8px rgba(42,27,61,0.05); white-space: pre-wrap; }
+  .msg-wrapper .msg-row.incoming .msg-bubble { background: #fff; border: 1px solid var(--border); border-top-left-radius: 4px; }
+  .msg-wrapper .msg-row.outgoing .msg-bubble { background: linear-gradient(135deg, var(--gold), var(--gold-dark)); color: var(--dark); border-top-right-radius: 4px; }
+  .msg-wrapper .msg-meta { font-size: 0.66rem; margin-top: 4px; opacity: 0.7; display: flex; gap: 6px; }
+  .msg-wrapper .msg-row.outgoing .msg-meta { justify-content: flex-end; }
+  .msg-wrapper .msg-avatar { width: 30px; height: 30px; border-radius: 50%; flex-shrink: 0; background: linear-gradient(135deg, var(--gold), var(--gold-deep)); color: var(--dark);
+    display: grid; place-items: center; font-weight: 800; font-size: 0.7rem; align-self: flex-end; }
+
+  .msg-wrapper .chat-input { flex-shrink: 0; border-top: 1px solid var(--border); padding: 12px 16px; background: #fff; }
+  .msg-wrapper .chat-input-inner { display: flex; align-items: flex-end; gap: 8px; background: var(--light); border: 1px solid var(--border); border-radius: 14px; padding: 6px; }
+  .msg-wrapper .chat-input-inner:focus-within { border-color: var(--gold); background: #fff; box-shadow: 0 0 0 3px rgba(201,162,39,0.15); }
+  .msg-wrapper .chat-input textarea { flex: 1; border: none; outline: none; background: transparent; font-family: inherit; font-size: 0.9rem; color: var(--dark); resize: none; max-height: 100px; padding: 8px 6px; line-height: 1.4; }
+  .msg-wrapper .input-action { width: 36px; height: 36px; border-radius: 10px; border: none; background: transparent; cursor: pointer; display: grid; place-items: center; font-size: 1rem; flex-shrink: 0; }
+  .msg-wrapper .input-action:hover { background: var(--champagne); }
+  .msg-wrapper .send-btn { width: 40px; height: 40px; border-radius: 12px; border: none; background: var(--gold); color: var(--dark); cursor: pointer; display: grid; place-items: center; font-size: 1rem; box-shadow: var(--gold-shadow); flex-shrink: 0; }
+  .msg-wrapper .send-btn:hover:not(:disabled) { background: var(--dark); color: var(--gold); }
+  .msg-wrapper .send-btn:disabled { opacity: 0.4; cursor: not-allowed; box-shadow: none; }
+  .msg-wrapper .empty-chat { flex: 1; display: flex; flex-direction: column; align-items: center; justify-content: center; padding: 40px; text-align: center; }
+  .msg-wrapper .empty-chat .empty-ico { font-size: 2.6rem; margin-bottom: 14px; opacity: 0.5; }
+  .msg-wrapper .empty-chat h3 { font-size: 1.05rem; font-weight: 800; margin-bottom: 6px; }
+  .msg-wrapper .empty-chat p { color: var(--gray); font-size: 0.88rem; max-width: 340px; }
+
+  .msg-wrapper .toast { position: fixed; bottom: 24px; right: 24px; z-index: 999; background: var(--dark); color: #fff; padding: 12px 18px; border-radius: 12px; display: flex; align-items: center; gap: 10px;
+    font-size: 0.88rem; font-weight: 600; transform: translateY(140%); opacity: 0; transition: transform .4s ease, opacity .4s ease; border-left: 4px solid var(--gold); max-width: 340px; }
+  .msg-wrapper .toast.show { transform: translateY(0); opacity: 1; }
+  .msg-wrapper .toast .toast-ico { width: 26px; height: 26px; border-radius: 50%; background: var(--gold); color: var(--dark); display: grid; place-items: center; font-size: 0.8rem; font-weight: 800; }
+
+  .pay-modal { position: fixed; inset: 0; z-index: 1000; display: none; align-items: center; justify-content: center; padding: 16px; background: rgba(42,27,61,.55); font-family: 'Segoe UI', system-ui, sans-serif; }
+  .pay-modal.open { display: flex; }
+  .pay-dialog { width: 100%; max-width: 440px; background: #fff; border-radius: 18px; overflow: hidden; box-shadow: 0 16px 40px rgba(42,27,61,.25); color: #2A1B3D; }
+  .pay-head { display: flex; justify-content: space-between; align-items: center; padding: 18px 22px; border-bottom: 1px solid #E8E1D0; background: linear-gradient(90deg, #F5EDD8, #fff); }
+  .pay-head h3 { font-size: 1.05rem; font-weight: 800; margin: 0; }
+  .pay-x { width: 34px; height: 34px; border-radius: 50%; border: none; background: transparent; cursor: pointer; font-size: 1.1rem; color: #6B7280; }
+  .pay-body { padding: 22px; display: grid; gap: 14px; }
+  .pay-total { text-align: center; background: #FBF8F1; border: 1px dashed #C9A227; border-radius: 14px; padding: 16px; }
+  .pay-total small { display: block; font-size: .72rem; text-transform: uppercase; letter-spacing: .6px; color: #6B7280; }
+  .pay-total strong { font-size: 1.6rem; font-weight: 800; color: #8A6F26; }
+  .pay-note { font-size: .82rem; color: #6B7280; text-align: center; margin: 0; }
+  .pay-go { height: 46px; border: none; border-radius: 12px; background: #C9A227; color: #2A1B3D; font-weight: 800; font-size: .95rem; cursor: pointer; box-shadow: 0 6px 20px rgba(201,162,39,.35); }
+  .pay-go:hover:not(:disabled) { background: #2A1B3D; color: #E8D48B; }
+  .pay-go:disabled { opacity: .5; cursor: not-allowed; }
+
+  @media (max-width: 980px) {
+    .msg-wrapper .messaging { grid-template-columns: 1fr; height: calc(100vh - 160px); min-height: 500px; }
+    .msg-wrapper .conv-sidebar { max-height: 200px; border-right: none; border-bottom: 1px solid var(--border); }
+    .msg-wrapper .conv-list { max-height: 140px; }
+  }
+  @media (max-width: 700px) {
+    .msg-wrapper .msg-hero { padding: 30px 0 26px; }
+    .msg-wrapper .chat-messages { padding: 14px 12px; }
+    .msg-wrapper .msg-row { max-width: 88%; }
+    .msg-wrapper .chat-head, .msg-wrapper .chat-state { padding: 12px 14px; }
+  }
+</style>
+
+<div class="msg-wrapper">
+
+<section class="msg-hero">
+  <div class="container">
+    <div class="msg-hero-inner">
+      <div>
+        <h1>Votre <em>messagerie</em></h1>
+        <p>Échangez directement avec les prestataires pour affiner votre projet.</p>
+      </div>
+      <div class="msg-hero-stats">
+        <div><strong><?= $totalConvs ?></strong><span>Conversations</span></div>
+        <div><strong><?= $totalNonLus ?></strong><span>Non lus</span></div>
+      </div>
+    </div>
+  </div>
+</section>
+
+<div class="container">
+  <div class="messaging">
+    <aside class="conv-sidebar">
+      <div class="conv-head">
+        <h2>Conversations <span><?= $totalConvs ?></span></h2>
+        <div class="conv-search"><span class="ico">🔍</span><input type="search" id="convSearch" placeholder="Rechercher un prestataire…"></div>
+      </div>
+      <div class="conv-filters">
+        <button class="conv-filter is-current" type="button" data-filter="all">Toutes</button>
+        <button class="conv-filter" type="button" data-filter="unread">Non lues</button>
+      </div>
+      <div class="conv-list" id="convList">
+        <?php if (!$conversations): ?>
+          <div class="empty-conv">Aucune conversation pour le moment.<br>Réservez un prestataire et attendez sa confirmation.</div>
+        <?php else: foreach ($conversations as $c): ?>
+          <div class="conv-item <?= ($c['id'] === $activeConv ? 'is-active' : '') ?> <?= ($c['non_lus'] > 0 ? 'unread' : '') ?>"
+               data-id="<?= $c['id'] ?>"
+               data-name="<?= htmlspecialchars($c['name'], ENT_QUOTES) ?>"
+               data-role="<?= htmlspecialchars($c['role'], ENT_QUOTES) ?>"
+               data-avatar="<?= htmlspecialchars($c['avatar'], ENT_QUOTES) ?>">
+            <div class="conv-avatar"><?= htmlspecialchars($c['avatar']) ?></div>
+            <div class="conv-body">
+              <div class="conv-top">
+                <span class="conv-name"><?= htmlspecialchars($c['name']) ?></span>
+                <span class="conv-time"><?= htmlspecialchars($c['last_at'] ? date('H:i', strtotime($c['last_at'])) : '') ?></span>
+              </div>
+              <div class="conv-role"><?= htmlspecialchars($c['role']) ?></div>
+              <div class="conv-preview"><?= htmlspecialchars(mb_substr($c['last_msg'] ?: 'Aucun message', 0, 60)) ?></div>
+            </div>
+            <?php if ($c['non_lus'] > 0): ?><span class="conv-badge"><?= $c['non_lus'] ?></span><?php endif; ?>
+          </div>
+        <?php endforeach; endif; ?>
+      </div>
+    </aside>
+
+    <div class="chat-panel" id="chatPanel">
+      <div class="chat-head">
+        <div class="chat-avatar" id="chatAvatar">—</div>
+        <div class="chat-ident">
+          <h3 id="chatName">Sélectionnez une conversation</h3>
+          <p id="chatStatus">Vos échanges apparaîtront ici.</p>
+        </div>
+        <div class="chat-actions">
+          <button type="button" class="dec-btn dec-ok" id="btnValider" hidden>✔ Valider</button>
+          <button type="button" class="dec-btn dec-ko" id="btnRejeter" hidden>✖ Rejeter</button>
+          <a class="icon-btn" href="reservations.php" title="Mes réservations">📅</a>
+        </div>
+      </div>
+      <div class="chat-state" id="chatState"></div>
+      <div class="chat-messages" id="chatMessages">
+        <div class="empty-chat"><div class="empty-ico">💬</div><h3>Aucune conversation ouverte</h3><p>Sélectionnez une conversation dans la liste.</p></div>
+      </div>
+      <div class="chat-input">
+        <div class="chat-input-inner">
+          <button class="input-action" type="button" id="btnAttach" title="Pièce jointe">📎</button>
+          <textarea id="msgInput" rows="1" placeholder="Écrivez votre message…"></textarea>
+          <button class="input-action" type="button" id="btnEmoji" title="Emoji">😊</button>
+          <button class="send-btn" type="button" id="btnSend" title="Envoyer" disabled>➤</button>
+        </div>
+      </div>
+    </div>
+  </div>
+</div>
+
+<div class="toast" id="toast" role="status" aria-live="polite"><span class="toast-ico">✓</span><span id="toastMsg">Prêt.</span></div>
+</div>
+
+<!-- Modal de paiement (client uniquement) -->
+<div class="pay-modal" id="payModal" role="dialog" aria-modal="true" aria-labelledby="payTitle">
+  <div class="pay-dialog">
+    <div class="pay-head"><h3 id="payTitle">💳 Paiement de la réservation</h3><button type="button" class="pay-x" id="payClose" aria-label="Fermer">✕</button></div>
+    <div class="pay-body">
+      <div class="pay-total"><small>Montant à payer</small><strong id="payAmount">—</strong></div>
+      <p class="pay-note">Paiement définitif et sécurisé via FedaPay (Mobile Money / carte). Une fois payé, la réservation passe « en cours ».</p>
+      <button type="button" class="pay-go" id="payGo">Payer avec FedaPay</button>
+    </div>
+  </div>
+</div>
+
+<script src="https://cdn.fedapay.com/checkout.js?v=1.1.7"></script>
+<script>
+(function () {
+  'use strict';
+  var CURRENT_USER_ID = <?= (int)$currentUserId ?>;
+  var FEDAPAY_PK = <?= json_encode(FEDAPAY_PUBLIC_KEY) ?>;
+  var PAYER = <?= json_encode($payer, JSON_UNESCAPED_UNICODE | JSON_HEX_TAG | JSON_HEX_AMP) ?>;
+  var BASE_URL = window.location.href.split('?')[0];
+
+  var $ = function (id) { return document.getElementById(id); };
+  function money(n) { return Number(n).toLocaleString('fr-FR') + ' FCFA'; }
+  function fmtTime(d) { if (!d) return ''; d = new Date(d.replace(' ', 'T')); return ('0'+d.getHours()).slice(-2)+':'+('0'+d.getMinutes()).slice(-2); }
+  function fmtDay(d) {
+    if (!d) return ''; d = new Date(d.replace(' ', 'T')); var now = new Date();
+    if (d.toDateString() === now.toDateString()) return "Aujourd'hui";
+    var y = new Date(now); y.setDate(now.getDate()-1);
+    if (d.toDateString() === y.toDateString()) return 'Hier';
+    return d.toLocaleDateString('fr-FR', { day:'2-digit', month:'short', year:'numeric' });
+  }
+  var toastTimer = null;
+  function toast(msg) { var t = $('toast'); $('toastMsg').textContent = msg; t.classList.add('show'); clearTimeout(toastTimer); toastTimer = setTimeout(function () { t.classList.remove('show'); }, 3200); }
+
+  function postFetch(params, onJson, onErr) {
+    var fd = new FormData();
+    Object.keys(params).forEach(function (k) { fd.append(k, params[k]); });
+    fetch(BASE_URL, { method:'POST', body:fd, credentials:'same-origin' })
+      .then(function (r) { return r.text(); })
+      .then(function (txt) {
+        var data; try { data = JSON.parse(txt); } catch (e) { console.error(txt); if (onErr) onErr('Réponse serveur non-JSON'); return; }
+        onJson(data);
+      }).catch(function () { if (onErr) onErr('Erreur réseau'); });
+  }
+
+  var activeConvId = null, pollTimer = null, curState = null;
+
+  function loadMessages(convId, cb) {
+    postFetch({ action:'fetch', conversation_id:convId }, function (d) {
+      if (d.success) cb(d.messages, d.state); else { console.error(d.error); cb([], null); }
+    }, function (m) { toast(m); cb([], null); });
+  }
+
+  function renderState(st) {
+    curState = st;
+    var bar = $('chatState'), ok = $('btnValider'), ko = $('btnRejeter');
+    bar.className = 'chat-state'; bar.innerHTML = '';
+    if (!st || !st.has) { ok.hidden = true; ko.hidden = true; return; }
+
+    if (st.paye === 1) {
+      ok.hidden = true; ko.hidden = true;
+      bar.className = 'chat-state show st-ok';
+      bar.textContent = '✅ Paiement effectué (' + money(st.montant) + ') — réservation en cours';
+      return;
+    }
+    var finished = st.statut !== 'confirmee';
+    ok.hidden = finished; ko.hidden = finished;
+    ok.disabled = st.statut_demande === 'acceptee';
+    ko.disabled = st.statut_demande === 'refusee';
+    if (finished) return;
+
+    if (st.statut_demande === 'acceptee') {
+      bar.className = 'chat-state show st-pay';
+      var s = document.createElement('span'); s.textContent = '✅ Demande validée — vous pouvez payer ' + money(st.montant);
+      var b = document.createElement('button'); b.type = 'button'; b.className = 'pay-btn'; b.textContent = '💳 Payer maintenant';
+      b.addEventListener('click', openPayModal);
+      bar.appendChild(s); bar.appendChild(b);
+    } else if (st.statut_demande === 'refusee') {
+      bar.className = 'chat-state show st-ko'; bar.textContent = '❌ Demande rejetée';
+    } else {
+      bar.className = 'chat-state show st-wait'; bar.textContent = '⏳ En attente de validation — validez ou rejetez cette demande';
+    }
+  }
+
+  function refresh() {
+    var item = document.querySelector('.conv-item.is-active');
+    loadMessages(activeConvId, function (msgs, st) { renderMessages(msgs, item); if (st) renderState(st); });
+  }
+
+  function decide(decision) {
+    if (!activeConvId) return;
+    if (decision === 'refusee' && !confirm('Rejeter cette demande ?')) return;
+    postFetch({ action:'decision', conversation_id:activeConvId, decision:decision }, function (d) {
+      if (d.success) { renderState(d.state); refresh(); toast(decision === 'acceptee' ? 'Demande validée' : 'Demande rejetée'); }
+      else toast('Erreur : ' + (d.error || 'action impossible'));
+    }, toast);
+  }
+  $('btnValider').addEventListener('click', function () { decide('acceptee'); });
+  $('btnRejeter').addEventListener('click', function () { decide('refusee'); });
+
+  /* ---------- Paiement FedaPay ---------- */
+  function openPayModal() {
+    if (!curState || curState.paye === 1) return;
+    $('payAmount').textContent = money(curState.montant);
+    $('payModal').classList.add('open');
+  }
+  function closePayModal() { $('payModal').classList.remove('open'); $('payGo').disabled = false; }
+  $('payClose').addEventListener('click', closePayModal);
+  $('payModal').addEventListener('mousedown', function (e) { if (e.target === this) closePayModal(); });
+
+  $('payGo').addEventListener('click', function () {
+    if (!window.FedaPay) { toast('FedaPay indisponible, vérifiez votre connexion'); return; }
+    if (!curState) return;
+    var convId = activeConvId;
+    $('payGo').disabled = true;
+    FedaPay.init({
+      public_key: FEDAPAY_PK,
+      transaction: { amount: Math.round(curState.montant), description: 'Réservation RES-' + curState.reservation_id },
+      currency: { iso: 'XOF' },
+      customer: { email: PAYER.email || undefined, firstname: PAYER.prenom || undefined, lastname: PAYER.nom || undefined },
+      onComplete: function (resp) {
+        if (resp && resp.reason === FedaPay.CHECKOUT_COMPLETED && resp.transaction) {
+          postFetch({ action:'pay_verify', conversation_id:convId, transaction_id:resp.transaction.id }, function (d) {
+            if (d.success) { closePayModal(); renderState(d.state); refresh(); toast('Paiement effectué avec succès 🎉'); }
+            else { $('payGo').disabled = false; toast('Erreur : ' + (d.error || 'vérification impossible')); }
+          }, function (m) { $('payGo').disabled = false; toast(m); });
+        } else { $('payGo').disabled = false; }
+      }
+    }).open();
+  });
+
+  /* ---------- Messages ---------- */
+  function renderMessages(msgs, item) {
+    var box = $('chatMessages'); box.innerHTML = '';
+    if (!msgs.length) { box.innerHTML = '<div class="empty-chat"><div class="empty-ico">💬</div><h3>Aucun message</h3><p>Envoyez le premier message.</p></div>'; return; }
+    var prevDay = '';
+    msgs.forEach(function (m) {
+      var day = fmtDay(m.created_at);
+      if (day !== prevDay) { var sep = document.createElement('div'); sep.className = 'day-separator'; sep.textContent = day; box.appendChild(sep); prevDay = day; }
+      var mine = parseInt(m.author_id) === CURRENT_USER_ID;
+      var row = document.createElement('div'); row.className = 'msg-row ' + (mine ? 'outgoing' : 'incoming');
+      var av = document.createElement('div'); av.className = 'msg-avatar'; av.textContent = mine ? 'Moi' : (item ? item.dataset.avatar : '?');
+      var wrap = document.createElement('div');
+      var bubble = document.createElement('div'); bubble.className = 'msg-bubble'; bubble.textContent = m.contenu;
+      var meta = document.createElement('div'); meta.className = 'msg-meta';
+      var t = document.createElement('span'); t.textContent = fmtTime(m.created_at);
+      meta.appendChild(t); bubble.appendChild(meta); wrap.appendChild(bubble); row.appendChild(av); row.appendChild(wrap); box.appendChild(row);
+    });
+    box.scrollTop = box.scrollHeight;
+  }
+
+  function openConv(convId, item) {
+    activeConvId = convId;
+    document.querySelectorAll('.conv-item').forEach(function (i) { i.classList.remove('is-active'); });
+    if (item) {
+      item.classList.add('is-active');
+      $('chatName').textContent = item.dataset.name; $('chatAvatar').textContent = item.dataset.avatar; $('chatStatus').textContent = item.dataset.role;
+      var b = item.querySelector('.conv-badge'); if (b) b.remove(); item.classList.remove('unread');
+    }
+    renderState(null);
+    $('chatMessages').innerHTML = '<div class="empty-chat"><div class="empty-ico">⏳</div><h3>Chargement…</h3></div>';
+    loadMessages(convId, function (msgs, st) { renderMessages(msgs, item); renderState(st); });
+
+    if (pollTimer) clearInterval(pollTimer);
+    pollTimer = setInterval(function () {
+      if (activeConvId === convId && document.visibilityState === 'visible') {
+        loadMessages(convId, function (msgs, st) {
+          if (activeConvId !== convId) return;
+          var box = $('chatMessages'); if (!box) return;
+          if (msgs.length !== box.querySelectorAll('.msg-row').length) renderMessages(msgs, item);
+          if (st && JSON.stringify(st) !== JSON.stringify(curState)) renderState(st);
+        });
+      }
+    }, 5000);
+    if (history.replaceState) history.replaceState(null, '', '?conv=' + convId);
+    updateSendState();
+  }
+
+  document.querySelectorAll('.conv-item').forEach(function (item) {
+    item.addEventListener('click', function () { openConv(parseInt(item.dataset.id, 10), item); });
+  });
+  $('convSearch').addEventListener('input', function () {
+    var q = this.value.trim().toLowerCase();
+    document.querySelectorAll('.conv-item').forEach(function (it) { it.style.display = (it.dataset.name + ' ' + it.dataset.role).toLowerCase().indexOf(q) > -1 ? '' : 'none'; });
+  });
+  document.querySelectorAll('.conv-filter').forEach(function (btn) {
+    btn.addEventListener('click', function () {
+      document.querySelectorAll('.conv-filter').forEach(function (b) { b.classList.remove('is-current'); });
+      btn.classList.add('is-current');
+      document.querySelectorAll('.conv-item').forEach(function (it) {
+        it.style.display = (btn.dataset.filter === 'unread' && !it.classList.contains('unread')) ? 'none' : '';
+      });
+    });
+  });
+
+  var msgInput = $('msgInput'), btnSend = $('btnSend');
+  function updateSendState() { btnSend.disabled = msgInput.value.trim().length === 0 || !activeConvId; }
+  msgInput.addEventListener('input', function () { updateSendState(); msgInput.style.height = 'auto'; msgInput.style.height = Math.min(msgInput.scrollHeight, 100) + 'px'; });
+  msgInput.addEventListener('keydown', function (e) { if (e.key === 'Enter' && !e.shiftKey) { e.preventDefault(); sendMessage(); } });
+
+  function sendMessage() {
+    if (!activeConvId) { toast('Sélectionnez une conversation'); return; }
+    var text = msgInput.value.trim(); if (!text) return;
+    btnSend.disabled = true;
+    postFetch({ action:'send', conversation_id:activeConvId, contenu:text }, function (d) {
+      if (d.success) { msgInput.value = ''; msgInput.style.height = 'auto'; refresh(); }
+      else toast('Erreur : ' + (d.error || 'envoi impossible'));
+      updateSendState();
+    }, function (m) { toast(m); updateSendState(); });
+  }
+  btnSend.addEventListener('click', sendMessage);
+  $('btnAttach').addEventListener('click', function () { toast('Pièce jointe bientôt disponible'); });
+  var EMOJIS = ['😊','🙏','✨','🎉','❤️','👍','🥂','📅','📍','💬'];
+  $('btnEmoji').addEventListener('click', function () { msgInput.value += EMOJIS[Math.floor(Math.random() * EMOJIS.length)]; msgInput.focus(); updateSendState(); });
+
+  var urlConv = parseInt((new URLSearchParams(window.location.search)).get('conv') || '0', 10);
+  var allItems = document.querySelectorAll('.conv-item');
+  if (urlConv) { var t = document.querySelector('.conv-item[data-id="' + urlConv + '"]'); if (t) openConv(urlConv, t); }
+  else if (allItems.length) openConv(parseInt(allItems[0].dataset.id, 10), allItems[0]);
+})();
+</script>
+
+<?php require __DIR__ . '/footer.php'; ?>
